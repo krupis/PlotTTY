@@ -18,7 +18,7 @@ from PySide6.QtWidgets import QApplication
 
 from modules.controllers.connection_session import ConnectionSession, ConnectionState, TRANSPORT_TYPES
 from modules.core.extraction import ExtractionRule
-from modules.core.rtt_transport import RttSettings, RttTransport
+from modules.core.rtt_transport import RTT_READ_SIZE, RttSettings, RttTransport
 from modules.core.serial_transport import SerialSettings, SerialTransport
 from modules.core.connection_settings import ConnectionSettings
 from modules.core.transport import Transport
@@ -207,6 +207,29 @@ class TransportTest(unittest.TestCase):
             session.connect_device()
             self.assertTrue(session.is_connected)
             session.disconnect_device()
+
+    def test_rtt_waits_only_after_short_or_empty_reads(self):
+        received = []
+        transport = RttTransport(RttSettings(),
+                                 on_bytes_received=lambda source, data, stamp: received.append(data),
+                                 on_error=lambda source, message: self.fail(message))
+        self.addCleanup(transport.close)
+        probe = FakeJLink()
+        transport._jlink = probe
+        full = b'x' * RTT_READ_SIZE
+        probe.chunks = deque([full, full, b'end', b''])
+        waits = []
+
+        def wait(seconds):
+            waits.append((len(probe.chunks), seconds))
+            if not probe.chunks:
+                transport._stop.set()
+
+        with patch.object(transport._stop, "wait", side_effect=wait):
+            transport._poll()
+        APP.processEvents()
+        self.assertEqual(waits, [(1, 0.01), (0, 0.01)])
+        self.assertEqual(received, [full, full, b'end'])
 
     def test_rtt_failed_setup_closes_probe(self):
         for operation in ("connect", "rtt_start"):

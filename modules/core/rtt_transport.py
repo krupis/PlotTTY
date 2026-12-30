@@ -6,6 +6,9 @@ from time import time
 from .transport import Transport
 
 
+RTT_READ_SIZE = 4096
+
+
 @dataclass
 class RttSettings:
     target: str = ""
@@ -69,14 +72,16 @@ class RttTransport(Transport):
         while not self._stop.is_set():
             try:
                 with self._lock:
-                    data = self._jlink.rtt_read(self.settings.up_channel, 4096) if self._jlink else []
+                    data = self._jlink.rtt_read(self.settings.up_channel, RTT_READ_SIZE) if self._jlink else []
                 if data:
                     self.bytesReceived.emit(self, bytes(data), time())
             except Exception as exc:
                 if not self._stop.is_set():
                     self.errorReceived.emit(self, f"J-Link RTT: {exc}")
                 return
-            self._stop.wait(0.01)
+            # A full read may leave more bytes queued on the probe.
+            if len(data) < RTT_READ_SIZE:
+                self._stop.wait(0.01)
 
     def write(self, data: bytes) -> None:
         if not self.is_open:

@@ -14,7 +14,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from modules.core.extraction import ExtractionRule
+from modules.core.extraction import CapturedValue, ExtractionRule
 from modules.core.series_store import SeriesStore
 from modules.widgets.plot_widget import PlotWidget, _CurveData, _create_polygon, _prepare_plot_arrays
 
@@ -191,6 +191,40 @@ class PlotStylesTest(unittest.TestCase):
         return any(color.green() > color.blue() + 5 and color.green() > color.red() + 10
                    for px in range(x - 2, x + 3) for py in range(y - 2, y + 3)
                    if (color := image.pixelColor(px, py)))
+
+    def test_live_scroll_between_bursts_reuses_data_and_stops(self):
+        self.plot.clear_values()
+        self.plot.append_values([CapturedValue(t, 'a', t) for t in (0, 10, 11)])
+        with patch('modules.widgets.plot_widget.perf_counter', return_value=2.0) as clock:
+            self.plot.on_refresh_pending_data()
+            curve = self.plot._curves['a']
+            self.assertEqual(curve.tip, (11, 11))
+            path = curve.path
+            clock.return_value += .016
+            self.plot._refresh_frame()
+            self.assertAlmostEqual(self.plot.graph.time_range[1], 11.016)
+            self.assertIs(curve.path, path)
+            clock.return_value += 1
+            self.plot._refresh_frame()
+            self.assertAlmostEqual(self.plot.graph.time_range[1], 11.05)
+            self.assertIsNone(self.plot._last_frame_time)
+            self.plot.append_values([CapturedValue(11.02, 'a', 9)])
+            self.plot.on_refresh_pending_data()
+            self.assertAlmostEqual(self.plot.graph.time_range[1], 11.05)
+            self.assertEqual(curve.tip, (11.02, 9))
+            self.assertEqual(self.plot._series['a'].sample_count(), 4)
+            self.plot.on_time_range_changed(1, 5)
+            self.plot._refresh_frame()
+            self.assertEqual(self.plot.graph.time_range, (1, 5))
+
+    def test_expensive_frames_slow_only_the_display_timer(self):
+        with patch('modules.widgets.plot_widget.perf_counter', return_value=1.0):
+            for cost, interval in ((.012, 33), (.006, 33), (.002, 16)):
+                self.plot.graph.paint_seconds = cost
+                self.plot.append_values([CapturedValue(9, 'a', cost)])
+                self.plot._refresh_frame()
+                self.assertEqual(self.plot._timer.interval(), interval)
+        self.assertEqual(self.plot._series['a'].sample_count(), 5)
 
     def test_dot_size_stays_small_when_zooming_value_axis(self):
         self.plot.set_series_style('a', 'dots')

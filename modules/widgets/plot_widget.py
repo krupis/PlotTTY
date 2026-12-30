@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from html import escape
 import math
+from time import perf_counter
 
 import numpy as np
 
@@ -19,7 +20,8 @@ from ..core.series_colors import default_series_color
 from .plot_mode_button import PLOT_STYLES, PlotModeButton
 
 
-PLOT_REFRESH_INTERVAL_MS = 33
+PLOT_REFRESH_INTERVAL_MS = 16
+SCROLL_HEADROOM_SECONDS = 0.05
 PLOT_BACKGROUND = QColor("#151c20")
 PLOT_SURFACE = QColor("#0f1417")
 PLOT_BORDER = QColor("#45565f")
@@ -39,6 +41,7 @@ class _CurveData:
     color: QColor
     style: str = "lines"
     latest: str = ""
+    tip: tuple[float, float] | None = None
     xData: np.ndarray = field(default_factory=lambda: np.empty(0))
     yData: np.ndarray = field(default_factory=lambda: np.empty(0))
     path: QPainterPath = field(default_factory=QPainterPath)
@@ -85,7 +88,7 @@ class _PlotCanvas(QWidget):
         self._hover_tip.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._hover_tip.setMinimumWidth(170)
         self._hover_timer = QTimer(self)
-        self._hover_timer.setInterval(PLOT_REFRESH_INTERVAL_MS)
+        self._hover_timer.setInterval(33)
         self._hover_timer.timeout.connect(self._update_hover_tooltip)
         self.empty_message = "Waiting for series"
         self._curves: dict[str, _CurveData] = {}
@@ -93,6 +96,7 @@ class _PlotCanvas(QWidget):
         self.mode_buttons: dict[str, PlotModeButton] = {}
         self._panels: dict[str, QRectF] = {}
         self._y_ranges: dict[str, tuple[float, float]] = {}
+        self.paint_seconds = 0.0
         self._time_range = (0.0, 10.0)
         self._drag_position: QPoint | None = None
         self._drag_range = self._time_range
@@ -201,9 +205,13 @@ class _PlotCanvas(QWidget):
         return None
 
     def _y_range(self, label: str) -> tuple[float, float]:
-        return self._y_ranges.get(label, _value_range(self._curves[label].yData))
+        limits = self._y_ranges.get(label)
+        if limits is None:
+            limits = _value_range(self._curves[label].yData)
+        return limits
 
     def paintEvent(self, _event) -> None:
+        start = perf_counter()
         painter = QPainter(self)
         painter.fillRect(self.rect(), PLOT_BACKGROUND)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
@@ -218,6 +226,7 @@ class _PlotCanvas(QWidget):
                 self._draw_panel(painter, panel, plot, label, self._curves[label])
                 if self._selection is not None and self._selection[0] == label:
                     self._draw_selection(painter, plot)
+        self.paint_seconds = perf_counter() - start
 
     def _draw_selection(self, painter: QPainter, plot: QRectF) -> None:
         _, left, right = self._selection
@@ -290,12 +299,26 @@ class _PlotCanvas(QWidget):
         curve_pen.setCosmetic(True)
         painter.save()
         if curve.style != "dots":
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
             painter.setTransform(transform)
             painter.setClipRect(QRectF(start_time, minimum, end_time - start_time, maximum - minimum))
             painter.setPen(curve_pen)
+            # Two thin strokes avoid Qt's expensive wide-path tessellation.
+            # Dense paths already cover adjacent pixels and only need one pass.
+            if curve.path.elementCount() <= 2 * plot.width():
+                painter.translate(0, -0.35 / y_scale)
+                painter.drawPath(curve.path)
+                painter.translate(0, 0.7 / y_scale)
             painter.drawPath(curve.path)
+            painter.resetTransform()
+            if curve.tip is not None and start_time <= curve.tip[0] <= end_time and minimum <= curve.tip[1] <= maximum:
+                tip = transform.map(QPointF(*curve.tip))
+                painter.setClipRect(plot.adjusted(-3, 0, 3, 0))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(curve.color)
+                painter.drawEllipse(tip, 3, 3)
         painter.restore()
-        if curve.style == "dots" or (curve.style == "digital" and len(curve.xData) == 1):
+        if curve.style == "dots":
             dot_color = QColor(curve.color)
             dot_color.setAlpha(170)
             painter.save()
@@ -625,9 +648,7 @@ class PlotWidget(QWidget):
         self.auto_scroll_button.setMinimumWidth(130)
         self.auto_scroll_button.setCheckable(True)
         self.auto_scroll_button.setChecked(True)
-        self.auto_scroll_button.toggled.connect(
-            lambda checked: self.auto_scroll_button.setText("Auto scroll on" if checked else "Auto scroll off")
-        )
+        self.auto_scroll_button.toggled.connect(self._auto_scroll_changed)
         self.auto_scroll_button.setToolTip(AUTO_SCROLL_TOOLTIP)
         self.auto_scroll_button.clicked.connect(self.on_toggle_auto_scroll)
         self.fit_capture_button = QPushButton("Fit capture")
@@ -664,8 +685,10 @@ class PlotWidget(QWidget):
         layout.addWidget(self.scroll_area, 1)
         layout.addWidget(self.time_axis_label)
         self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.setInterval(PLOT_REFRESH_INTERVAL_MS)
-        self._timer.timeout.connect(self.on_refresh_pending_data)
+        self._last_frame_time: float | None = None
+        self._timer.timeout.connect(self._refresh_frame)
         self._timer.start()
         self._average_job = None
         self._average_timer = QTimer(self)
@@ -750,6 +773,7 @@ class PlotWidget(QWidget):
         self._series_styles.clear()
         self._curves.clear()
         self._start_time = None
+        self._last_frame_time = None
         self._has_pending_refresh = False
         self.graph.clear_y_ranges()
         self.graph.empty_message = "Waiting for series"
@@ -772,16 +796,49 @@ class PlotWidget(QWidget):
         self._has_pending_refresh = False
 
     @Slot()
+    def _refresh_frame(self) -> None:
+        if not self._has_pending_refresh:
+            if self._last_frame_time is not None:
+                self._advance_live_view()
+            return
+        start = perf_counter()
+        self.on_refresh_pending_data()
+        # Leave time for acquisition and input when a redraw costs half a frame.
+        cost_ms = 1000 * (perf_counter() - start + self.graph.paint_seconds)
+        if cost_ms >= 7 and self._timer.interval() == PLOT_REFRESH_INTERVAL_MS:
+            self._timer.setInterval(33)
+        elif cost_ms < 5 and self._timer.interval() != PLOT_REFRESH_INTERVAL_MS:
+            self._timer.setInterval(PLOT_REFRESH_INTERVAL_MS)
+
+    @Slot()
     def on_refresh_pending_data(self) -> None:
         if not self._has_pending_refresh:
             return
-        self._has_pending_refresh = False
         if self.auto_scroll_button.isChecked():
-            self.show_recent_data()
-        elif self.fit_capture_button.isChecked():
-            self.fit_capture()
+            self._advance_live_view()
         else:
-            self._update_visible_curve_data()
+            self._has_pending_refresh = False
+            if self.fit_capture_button.isChecked():
+                self.fit_capture()
+            else:
+                self._update_visible_curve_data()
+
+    def _advance_live_view(self) -> None:
+        # Move the viewport between bursts, without changing sample values or timestamps.
+        now = perf_counter()
+        latest = self._latest_sample_time()
+        end = max(self._time_window, latest)
+        if latest >= self._time_window:
+            limit = latest + SCROLL_HEADROOM_SECONDS
+            elapsed = now - self._last_frame_time if self._last_frame_time is not None else 0
+            end = min(max(latest, self._last_time_range[1] + elapsed), limit)
+            self._last_frame_time = now if end < limit else None
+        if self._has_pending_refresh:
+            self._has_pending_refresh = False
+            self._set_time_range(end - self._time_window, end)
+        elif end != self._last_time_range[1]:
+            # No new data: reuse the existing paths and only change the transform.
+            self._move_view(end - self._time_window, end)
 
     def set_refresh_enabled(self, enabled: bool) -> None:
         """Hidden connection tabs collect samples without refreshing plots."""
@@ -790,6 +847,11 @@ class PlotWidget(QWidget):
             self.on_refresh_pending_data()
         else:
             self._timer.stop()
+
+    @Slot(bool)
+    def _auto_scroll_changed(self, checked: bool) -> None:
+        self._last_frame_time = None
+        self.auto_scroll_button.setText("Auto scroll on" if checked else "Auto scroll off")
 
     @Slot(bool)
     def on_toggle_auto_scroll(self, enabled: bool) -> None:
@@ -806,6 +868,7 @@ class PlotWidget(QWidget):
             self.fit_capture()
 
     def show_recent_data(self) -> None:
+        self._last_frame_time = None
         latest_time = self._latest_sample_time()
         self._set_time_range(max(0.0, latest_time - self._time_window), max(self._time_window, latest_time))
 
@@ -814,10 +877,13 @@ class PlotWidget(QWidget):
 
     def _set_time_range(self, start_time: float, end_time: float) -> None:
         start_time, end_time = _nonnegative_time_range(start_time, end_time)
+        self._move_view(start_time, end_time)
+        self._update_visible_curve_data(start_time, end_time)
+
+    def _move_view(self, start_time: float, end_time: float) -> None:
         self._last_time_range = (start_time, end_time)
         self.graph.set_time_range(start_time, end_time)
         self.time_axis_label.update()
-        self._update_visible_curve_data(start_time, end_time)
 
     @Slot(float, float)
     def on_time_range_changed(self, start_time: float, end_time: float) -> None:
@@ -924,6 +990,8 @@ class PlotWidget(QWidget):
         for label, curve in self._curves.items():
             series = self._series[label]
             latest = series.latest_value()
+            timestamp = series.latest_timestamp()
+            curve.tip = (timestamp, latest) if timestamp is not None and latest is not None else None
             curve.latest = _format_axis_value(latest) if latest is not None else "—"
             visible_samples = self._read_curve_data(label, start_time, end_time)
             visible_counts.append(visible_samples)
@@ -952,6 +1020,7 @@ class PlotWidget(QWidget):
         super().resizeEvent(event)
 
     def closeEvent(self, event) -> None:
+        self._timer.stop()
         self.clear_selection()
         for series in self._series.values():
             series.close()
